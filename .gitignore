@@ -9,6 +9,9 @@ __pycache__/
 venv/
 env/
 
+# SQLite database (generated; schema lives in source, data does not)
+provenance.db*
+
 # Jupyter
 .ipynb_checkpoints/
 

@@ -8,7 +8,7 @@
 
 A creator submits `POST /submit` with their text and a `creator_id`. The rate limiter checks the caller first — over the limit returns a `429` and the text never reaches detection. If the request is within the limit, the route handler validates the body and mints a unique `content_id` for this piece of content.
 
-The raw text then flows into both detection signals independently. Signal 1 sends it to the Groq LLM, which returns a structured judgment (verdict, confidence, and a short reason) mapped to an `llm_score` between 0 and 1. Signal 2 runs independently — pure Python, no external calls — computing sentence-length variance and type-token ratio on the same text, normalized into a `stylometric_score` on the same scale. Neither signal sees the other's output.
+The raw text then flows into both detection signals independently. Signal 1 sends it to the Groq LLM, which returns a structured judgment (verdict, confidence, and a short reason); the verdict and confidence are mapped to an `llm_score` between 0 and 1, and the reason is retained as `llm_reason` for the audit log. Signal 2 runs independently — pure Python, no external calls — computing sentence-length variance and type-token ratio on the same text, normalized into a `stylometric_score` on the same scale. Neither signal sees the other's output.
 
 The confidence scorer combines both scores into a single `confidence` value. The label generator then maps that value to one of three attribution bands — `likely_human`, `uncertain`, or `likely_ai` — and produces the plain-language transparency label a reader would see. Both the current state and the full event (including individual signal scores) are written to SQLite before the response goes back to the client — the creator receives their `content_id`, which they'll need if they want to appeal.
 
@@ -36,9 +36,9 @@ The confidence scorer combines both scores into a single `confidence` value. The
 │  calls Groq API,     │    │  computes sentence   │
 │  maps response→score │    │  variance + TTR      │
 └──────────┬───────────┘    └──────────┬───────────┘
-           │ out: {verdict,            │ out: {variance, TTR}
-           │  confidence, reason}      │ in:  stylometric_score (0..1)
-           │ in:  llm_score (0..1)     │
+           │ out: {llm_score, reason}  │ stylometric_score (0..1)
+           │ in:  llm_score (0..1)     │ 
+           │                           │
            └────────────┬──────────────┘
                         ▼
            ┌──────────────────────────────┐
@@ -52,8 +52,9 @@ The confidence scorer combines both scores into a single `confidence` value. The
            │  maps confidence to          │
            │  attribution band + label    │
            └────────────┬─────────────────┘
-                        │  {attribution, label}
-                        ▼
+                        │  out: {attribution, label}
+                        │  in: {content_id, creator_id, text, attribution, confidence,
+                        ▼       llm_score, stylometric_score, llm_reason, label}
            ┌──────────────────────────────┐
            │  SQLite storage              │
            │  writes submissions row      │
@@ -104,7 +105,7 @@ A creator who disputes a result calls `POST /appeal` with their `content_id` and
             Client
                │
                └──► human reviewer: GET /log
-                    (sees content_id, attribution, confidence, scores, appeal_reasoning)
+                    (sees content_id, attribution, confidence, scores, llm_reason, appeal_reasoning)
 ```
 
 ### API surface
@@ -120,7 +121,7 @@ A creator who disputes a result calls `POST /appeal` with their `content_id` and
 - **`submissions`** — current state of each piece of content; supports the appeal `UPDATE`:
   `content_id (PK, uuid)`, `creator_id`, `text`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, `status` (`classified` | `under_review`), `created_at`.
 - **`audit_log`** — append-only event history; `GET /log` reads the most recent:
-  `id (PK, integer)`, `content_id`, `event_type` (`submission` | `appeal`), `timestamp`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, `status`, `appeal_reasoning` — `confidence`, `llm_score`, `stylometric_score` nullable for appeal events; `appeal_reasoning` nullable for submission events.
+  `id (PK, integer)`, `content_id`, `event_type` (`submission` | `appeal`), `timestamp`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, `llm_reason`, `status`, `appeal_reasoning` — `confidence`, `llm_score`, `stylometric_score`, `llm_reason` nullable for appeal events; `appeal_reasoning` nullable for submission events.
 
 ---
 
@@ -133,12 +134,12 @@ The pipeline uses two **distinct** signals — one semantic, one structural — 
 We send the text to `llama-3.3-70b-versatile` with a structured prompt at `temperature=0`, which makes the model's output deterministic — the same input always produces the same result. The prompt defines four specific criteria for the model to evaluate; we control what it measures, so it is not making arbitrary judgments.
 
 **What the prompt asks the model to evaluate:**
-1. **Structural predictability** — are sentences and paragraphs uniform in length and shape, or varied?
+1. **Coherence & idea flow** — do ideas develop with genuine insight and unexpected turns, or progress in a smooth, predictable, formulaic way?
 2. **Vocabulary specificity** — are word choices generic and interchangeable, or concrete and particular?
 3. **Rhetorical hedging** — does the text use filler phrases like "it is important to note" or "on the other hand" in a patterned way?
 4. **Personal voice** — are there idiosyncratic details, abrupt shifts, or specifics that only someone with lived experience would include?
 
-The model returns a verdict ("ai", "human", or "uncertain"), a confidence between 0 and 1, and a short reason. These are internal to Signal 1 — the confidence scorer never sees them. Signal 1 converts them into a single number, `llm_score`, which represents the estimated probability that the text is AI-generated:
+The model returns a verdict ("ai", "human", or "uncertain"), a confidence between 0 and 1, and a short reason. The verdict and confidence are internal to Signal 1 — the confidence scorer never sees them — and are converted into a single number, `llm_score`, which represents the estimated probability that the text is AI-generated. The reason is retained as `llm_reason` and stored in the audit log so reviewers can see why the model decided as it did:
 
 - Model says **"ai"** with 80% confidence → `llm_score = 0.80`
 - Model says **"human"** with 80% confidence → `llm_score = 0.20` (flipped: 80% confident it's human means 20% chance it's AI)
@@ -190,7 +191,7 @@ A non-native English speaker writes a heartfelt blog post drawn from personal ex
 
 This is the worst case precisely because the signals agree: both share the same blind spot. Their agreement is falsely reinforcing, not genuine confirmation — the disagreement signal only fires when the two signals diverge, and there is no divergence here.
 
-The creator reads a label implying their own work looks AI-generated. They submit an appeal with their reasoning — "I wrote this from personal experience; I am a non-native speaker and my style is formal." The system sets their status to `under_review` and logs the appeal alongside the original decision. A human reviewer then sees the original text, both signal scores, the confidence, and the label that was shown — enough context to make a fair call.
+The creator reads a label implying their own work looks AI-generated. They submit an appeal with their reasoning — "I wrote this from personal experience; I am a non-native speaker and my style is formal." The system sets their status to `under_review` and logs the appeal alongside the original decision. A human reviewer then sees the original text, both signal scores, the model's reason, the confidence, and the label that was shown — enough context to make a fair call.
 
 This scenario is why the `likely_ai` threshold is set conservatively high, the `uncertain` band is wide on the AI side, and every label is worded as an automated estimate rather than a verdict.
 
@@ -237,7 +238,7 @@ Any creator who received a classification on their content can submit an appeal 
 
 The creator provides their `content_id` and a plain-text `creator_reasoning` explaining why they believe the classification is wrong. The system immediately sets the submission's status to `under_review` and appends an appeal event to the audit log. No automated re-classification happens — a person decides the outcome.
 
-A human reviewer opening the audit log (`GET /log`) sees the fields stored directly in `audit_log`: `content_id`, `event_type`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, and `appeal_reasoning`. The audit log does not store the original text — a reviewer who needs the full submission can join `audit_log` with `submissions` on `content_id` to retrieve it. A full production system would expose a dedicated endpoint (e.g., `GET /appeals`) that returns this joined view directly to reviewers.
+A human reviewer opening the audit log (`GET /log`) sees the fields stored directly in `audit_log`: `content_id`, `event_type`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, `llm_reason`, and `appeal_reasoning`. The audit log does not store the original text — a reviewer who needs the full submission can join `audit_log` with `submissions` on `content_id` to retrieve it. A full production system would expose a dedicated endpoint (e.g., `GET /appeals`) that returns this joined view directly to reviewers.
 
 One known gap: the audit log has no mechanism to mark an appeal as resolved. A reviewer who has already acted on a case will see it again the next time they open the queue. Tracking resolution state is out of scope for this project.
 
