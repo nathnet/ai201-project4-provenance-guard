@@ -120,7 +120,7 @@ A creator who disputes a result calls `POST /appeal` with their `content_id` and
 - **`submissions`** — current state of each piece of content; supports the appeal `UPDATE`:
   `content_id (PK, uuid)`, `creator_id`, `text`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, `status` (`classified` | `under_review`), `created_at`.
 - **`audit_log`** — append-only event history; `GET /log` reads the most recent:
-  `id (PK, integer)`, `content_id`, `event_type` (`submission` | `appeal`), `timestamp`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, `appeal_reasoning` — `confidence`, `llm_score`, `stylometric_score` nullable for appeal events; `appeal_reasoning` nullable for submission events.
+  `id (PK, integer)`, `content_id`, `event_type` (`submission` | `appeal`), `timestamp`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, `status`, `appeal_reasoning` — `confidence`, `llm_score`, `stylometric_score` nullable for appeal events; `appeal_reasoning` nullable for submission events.
 
 ---
 
@@ -240,6 +240,19 @@ The creator provides their `content_id` and a plain-text `creator_reasoning` exp
 A human reviewer opening the audit log (`GET /log`) sees the fields stored directly in `audit_log`: `content_id`, `event_type`, `attribution`, `confidence`, `llm_score`, `stylometric_score`, and `appeal_reasoning`. The audit log does not store the original text — a reviewer who needs the full submission can join `audit_log` with `submissions` on `content_id` to retrieve it. A full production system would expose a dedicated endpoint (e.g., `GET /appeals`) that returns this joined view directly to reviewers.
 
 One known gap: the audit log has no mechanism to mark an appeal as resolved. A reviewer who has already acted on a case will see it again the next time they open the queue. Tracking resolution state is out of scope for this project.
+
+---
+
+## Rate Limiting
+
+`POST /submit` is rate-limited per client IP via Flask-Limiter (`storage_uri="memory://"`):
+
+`10 per minute; 100 per day`
+
+- **10 per minute** absorbs a genuine creator's editing-and-resubmit bursts while stopping a script from flooding the LLM signal, which is the expensive part of the pipeline.
+- **100 per day** caps sustained abuse from a single source over a longer window, where a per-minute limit alone would still allow thousands of calls.
+
+A creator submitting their own work touches the endpoint a handful of times an hour at most, so these limits sit comfortably above honest usage while keeping an adversary from running up the Groq free-tier quota. `POST /appeal` and `GET /log` are not rate-limited at this scope. The final values and the `429` evidence are documented in the README.
 
 ---
 
