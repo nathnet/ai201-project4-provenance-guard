@@ -5,3 +5,20 @@ Provenance Guard is a backend attribution system for creative-sharing platforms 
 Provenance Guard's goal is **not** to police creativity or punish AI use; it is to **protect attribution and give readers honest context** about what they are reading.
 
 One principle drives every design decision: **a false positive is the worst outcome.** Telling a human writer that their own work "looks AI-generated" is more damaging — to the creator, to trust, to the platform — than failing to catch a piece of AI text. Perfect AI detection is an unsolved problem, so the honest goal is a system that *communicates uncertainty* and gives creators recourse, not one that pretends to a certainty it does not have.
+
+---
+
+## Calibration Notes — changes from `planning.md`
+
+Calibrating against the four test inputs, we changed two constants from the plan:
+
+| Constant | Plan | Calibrated |
+| --- | --- | --- |
+| Signal weights (llm / stylometric) | `0.65 / 0.35` → | **`0.75 / 0.25`** |
+| `TTR_MAX` | `0.7` → | **`0.95`** |
+
+(`SPREAD_MAX` stayed at `8.0`.) `TTR_MAX` was raised because real inputs have TTRs of ~0.83–0.92, all above the original `0.7`, which left that metric saturated at zero. Weight shifted toward the LLM because stylometry proved unreliable on short prose.
+
+We also adapted Signal 1's system prompt: the confidence scale was calibrated so that high confidence (0.90+) requires two or more concrete tells, and formal or academic tone alone is explicitly not treated as evidence of AI. This lets the pipeline reach `likely_ai` on clearly machine-generated text while holding formal-but-human writing in `uncertain`.
+
+**Known limitation:** the hardest case is sophisticated AI that mimics formal human writing — both signals read it the same as a formal human author, so it lands right at the boundary. Lightly-edited or "humanized" AI can also slip through, since the LLM is persuaded by the added personal voice. The appeal workflow is the safeguard for the inverse case (a human wrongly flagged).

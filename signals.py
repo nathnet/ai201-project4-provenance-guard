@@ -1,10 +1,19 @@
 import json
+import re
+import statistics
 
 from groq import Groq
 
 from config import GROQ_API_KEY, LLM_MODEL
 
 _client = Groq(api_key=GROQ_API_KEY)
+
+# Stylometric calibration constants, tuned against representative inputs.
+# SPREAD_MAX: sentence-length std dev at/above which the text reads as fully
+# "bursty" (human). TTR_MAX: type-token ratio at/above which vocabulary reads
+# as fully diverse (human).
+SPREAD_MAX = 8.0
+TTR_MAX = 0.95
 
 SYSTEM_PROMPT = """
 You are an AI text detection classifier. Analyze the given text for signs of AI generation vs. human authorship using these four criteria:
@@ -20,7 +29,14 @@ Respond with a JSON object only, no other text:
 verdict "ai": text exhibits AI generation patterns (predictable idea flow, generic vocabulary, patterned hedging, no personal voice)
 verdict "human": text exhibits human authorship patterns (original idea flow, specific vocabulary, natural phrasing, personal voice present)
 verdict "uncertain": evidence is mixed or insufficient
-confidence: strength of the signal (0.0 = very weak, 1.0 = very strong)
+
+confidence: how concrete and unmistakable the evidence is for the verdict you gave, calibrated as:
+- 0.90-1.00: two or more concrete tells point the same way — for AI: stock filler phrases, formulaic transitions, patterned hedging, generic interchangeable vocabulary, or no specifics at all; for human: vivid personal voice, idiosyncratic detail, lived-experience specifics, or casual/irregular phrasing
+- 0.70-0.89: a single clear tell, or several weak ones
+- 0.55-0.69: leans one way on thin evidence — e.g. formal, academic, or polished prose that has no concrete tells either way (careful and non-native human writers produce this too)
+- 0.50: genuinely mixed, or too little text to judge
+
+Formal, academic, or polished tone is NOT by itself evidence of AI. Reserve high confidence for concrete tells, never for mere formality.
 """
 
 
@@ -53,3 +69,33 @@ def llm_signal(text: str) -> dict:
         score = 0.5
 
     return {"score": score, "reason": reason}
+
+
+def _sentence_length_spread(text: str) -> float:
+    """Standard deviation of per-sentence word counts (0.0 if < 2 sentences)."""
+    sentences = [s for s in re.split(r"[.!?]+", text) if s.strip()]
+    lengths = [len(s.split()) for s in sentences]
+    if len(lengths) < 2:
+        return 0.0
+    return statistics.pstdev(lengths)
+
+
+def _type_token_ratio(text: str) -> float:
+    """Unique words / total words, lowercased (0.0 if no words)."""
+    words = text.lower().split()
+    if not words:
+        return 0.0
+    return len(set(words)) / len(words)
+
+
+def stylometric_signal(text: str) -> float:
+    """Pure-Python structural signal; returns stylometric_score = P(AI) in [0, 1].
+
+    Low sentence-length spread and low vocabulary diversity both read as AI-like
+    (uniform), so each normalizes to a higher P(AI). The two are averaged.
+    """
+    spread = _sentence_length_spread(text)
+    ttr = _type_token_ratio(text)
+    p_spread = max(0.0, 1 - spread / SPREAD_MAX)
+    p_ttr = max(0.0, 1 - ttr / TTR_MAX)
+    return (p_spread + p_ttr) / 2

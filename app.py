@@ -9,7 +9,8 @@ from db import (
     insert_audit_event,
     insert_submission,
 )
-from signals import llm_signal
+from scoring import combine_confidence
+from signals import llm_signal, stylometric_signal
 
 app = Flask(__name__)
 
@@ -42,6 +43,8 @@ def submit():
     result = llm_signal(text)
     llm_score = result["score"]
     llm_reason = result["reason"]
+    stylometric_score = stylometric_signal(text)
+    confidence = combine_confidence(llm_score, stylometric_score)
 
     # The submissions row must exist before the audit event (FK), so write both
     # together in a single transaction.
@@ -52,9 +55,9 @@ def submit():
             creator_id=creator_id,
             text=text,
             attribution="PLACEHOLDER",
-            confidence="PLACEHOLDER",
+            confidence=confidence,
             llm_score=llm_score,
-            stylometric_score="PLACEHOLDER",
+            stylometric_score=stylometric_score,
         )
         insert_audit_event(
             conn,
@@ -62,9 +65,9 @@ def submit():
             event_type="submission",
             attribution="PLACEHOLDER",
             status="classified",
-            confidence="PLACEHOLDER",
+            confidence=confidence,
             llm_score=llm_score,
-            stylometric_score="PLACEHOLDER",
+            stylometric_score=stylometric_score,
             llm_reason=llm_reason,
         )
 
@@ -72,7 +75,7 @@ def submit():
         {
             "content_id": content_id,
             "attribution": "PLACEHOLDER",
-            "confidence": "PLACEHOLDER",
+            "confidence": confidence,
             "label": "PLACEHOLDER",
         }
     )
