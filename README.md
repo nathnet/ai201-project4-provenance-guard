@@ -6,19 +6,373 @@ Provenance Guard's goal is **not** to police creativity or punish AI use; it is 
 
 One principle drives every design decision: **a false positive is the worst outcome.** Telling a human writer that their own work "looks AI-generated" is more damaging — to the creator, to trust, to the platform — than failing to catch a piece of AI text. Perfect AI detection is an unsolved problem, so the honest goal is a system that *communicates uncertainty* and gives creators recourse, not one that pretends to a certainty it does not have.
 
+🎥 **Walkthrough video:**
+
+<a href="https://www.loom.com/share/05aed24cc2ff4ad9becb14a40461e98d">
+  <img src="https://cdn.loom.com/sessions/thumbnails/05aed24cc2ff4ad9becb14a40461e98d-fd4d12097cc494eb.jpg" alt="Watch the Provenance Guard walkthrough" width="640" />
+</a>
+
 ---
 
-## Calibration Notes — changes from `planning.md`
+## Architecture
 
-Calibrating against the four test inputs, we changed two constants from the plan:
+### `POST /submit` — classify a submission
+**Accepts** `{text, creator_id}` · **Returns** `{content_id, attribution, confidence, label}` · **Errors** `400` invalid body, `429` over rate limit
 
-| Constant | Plan | Calibrated |
+A per-IP rate limiter runs first (over the limit → `429`, before any detection). The handler validates the body and mints a `content_id`, then runs both detection signals. The confidence scorer combines them into `confidence` = P(AI); the label generator maps that to an attribution band (`likely_ai` / `uncertain` / `likely_human`) and the transparency label. A `submissions` row and an `audit_log` event are written in one transaction before the response returns.
+
+```
+  Client
+    │  POST /submit  {text, creator_id}
+    ▼
+┌──────────────────────────────┐
+│  Rate limiter                ├── over limit ──► 429 Too Many Requests ──► Client
+│  checks per-IP call rate     │
+└───────────────┬──────────────┘
+                │  {text, creator_id}
+                ▼
+┌──────────────────────────────┐
+│  Route handler               │
+│  validates body, mints UUID  │
+└───────────────┬──────────────┘
+                │  text
+           ┌────┴──────────────────────┐
+           ▼                           ▼
+┌──────────────────────┐    ┌──────────────────────┐
+│  Signal 1            │    │  Signal 2            │
+│  calls Groq API,     │    │  computes sentence   │
+│  maps response→score │    │  variance + TTR      │
+└──────────┬───────────┘    └──────────┬───────────┘
+           │ out: {llm_score, reason}  │ stylometric_score (0..1)
+           │ in:  llm_score (0..1)     │ 
+           │                           │
+           └────────────┬──────────────┘
+                        ▼
+           ┌──────────────────────────────┐
+           │  Confidence scorer           │
+           │  weighted average of scores  │
+           └────────────┬─────────────────┘
+                        │  confidence (0..1)
+                        ▼
+           ┌──────────────────────────────┐
+           │  Label generator             │
+           │  maps confidence to          │
+           │  attribution band + label    │
+           └────────────┬─────────────────┘
+                        │  out: {attribution, label}
+                        │  in: {content_id, creator_id, text, attribution, confidence,
+                        ▼       llm_score, stylometric_score, llm_reason, label}
+           ┌──────────────────────────────┐
+           │  SQLite storage              │
+           │  writes submissions row      │
+           │  + audit_log event           │
+           └────────────┬─────────────────┘
+                        │  {content_id, attribution, confidence,
+                        │   llm_score, stylometric_score, label}
+                        │   
+                        ▼
+           ┌──────────────────────────────┐
+           │  Response builder            │
+           │  serializes to JSON          │
+           └────────────┬─────────────────┘
+                        │  {content_id, attribution, confidence, label}
+                        │   
+                        │   
+                        ▼
+                      Client
+```
+
+### `POST /appeal` — contest a classification
+**Accepts** `{content_id, creator_reasoning}` · **Returns** `{content_id, status, message}` · **Errors** `400` invalid body, `404` unknown content_id
+
+Looks up the submission, sets its status to `under_review`, and appends an appeal event to the audit log beside the original decision so a human reviewer sees both. No automated re-classification — a person decides.
+
+```
+  Client
+    │  POST /appeal  {content_id, creator_reasoning}
+    ▼
+┌──────────────────────────────┐
+│  Route handler               ├── unknown content_id ──► 404 Not Found ──► Client
+│  validates, looks up UUID    │
+└──────────────┬───────────────┘
+               │  {content_id, creator_reasoning}
+               ▼
+┌──────────────────────────────┐
+│  SQLite storage              │
+│  updates status,             │
+│  appends audit_log event     │
+└──────────────┬───────────────┘
+               │  {content_id, updated status}
+               ▼
+┌──────────────────────────────┐
+│  Response builder            │
+│  serializes to JSON          │
+└──────────────┬───────────────┘
+               │  {content_id, status: "under_review", message}
+               ▼
+            Client
+               │
+               └──► human reviewer: GET /log
+                    (sees content_id, attribution, confidence, scores, llm_reason, appeal_reasoning)
+```
+
+### `GET /log` — audit visibility
+**Returns** `{entries: [ … ]}`
+
+Returns the most recent audit-log events as JSON. In production this would require auth; here it surfaces the log for transparency and grading.
+
+```
+  Client
+    │  GET /log
+    ▼
+┌──────────────────────────────┐
+│  Route handler               │
+└──────────────┬───────────────┘
+               │
+               ▼
+┌──────────────────────────────┐
+│  SQLite storage              │
+│  reads recent audit_log rows │
+│  (newest first)              │
+└──────────────┬───────────────┘
+               │  [audit events]
+               ▼
+┌──────────────────────────────┐
+│  Response builder            │
+│  serializes to JSON          │
+└──────────────┬───────────────┘
+               │  {entries: [ … ]}
+               ▼
+            Client
+```
+
+---
+
+## Detection Signals
+
+Two independent signals — one semantic, one structural — so the combination captures genuinely different properties of the text. When they agree, that is stronger evidence; when they diverge, the combined score lands in `uncertain`. Each signal outputs a score in **[0, 1] read as P(AI): higher = more AI-like, lower = more human-like.**
+
+### Signal 1 — Groq LLM (semantic)
+- **Measures:** whether the writing *reads* as AI, judged holistically on four criteria — idea flow, vocabulary specificity, rhetorical hedging, and personal voice. Returns `llm_score` (high → reads as AI, low → reads as human), plus a one-sentence reason kept in the audit log.
+- **Why we chose it:** it captures meaning and feel that surface statistics can't, and it is the stronger signal on modern, fluent AI.
+- **What it misses:** formal or academic human writing can read AI-like, and lightly-edited "humanized" AI fools it (the added personal voice persuades it). It also costs an API call and wobbles slightly at the band boundary even at `temperature=0`.
+
+### Signal 2 — Stylometric heuristics (structural)
+- **Measures:** surface uniformity, in pure Python — sentence-length spread (standard deviation of words per sentence) and type-token ratio (vocabulary diversity), each normalized and averaged into `stylometric_score`. High → uniform sentences + repetitive vocabulary (AI-like); low → varied sentences + diverse vocabulary (human-like).
+- **Why we chose it:** a transparent, zero-cost signal that is independent of the LLM — it judges structure, not meaning — so it can flag mechanically uniform AI and reinforce the LLM when the two agree.
+- **What it misses:** modern fluent AI (varied sentences, rich vocabulary) reads as human; it is unreliable on short texts (TTR inflated, spread noisy) and mislabels genuinely repetitive human writing such as simple poetry; it is easy to game once the metrics are known.
+
+---
+
+## Confidence Scoring
+
+The two signal scores combine into a single `confidence` = P(AI) with a weighted average:
+
+`confidence = 0.75 × llm_score + 0.25 × stylometric_score`
+
+The LLM is weighted higher because it judges meaning holistically and is more reliable on modern prose, while stylometry is noisier on short text. `confidence` then maps to three attribution bands:
+
+| confidence | attribution |
+| --- | --- |
+| ≥ 0.70 | `likely_ai` |
+| 0.40 – < 0.70 | `uncertain` |
+| < 0.40 | `likely_human` |
+
+The `uncertain` band is deliberately wide on the AI side so borderline cases default to *no accusation* — reflecting that a false positive is the worst outcome.
+
+**Example submissions:**
+
+| Submission | llm_score | stylometric_score | confidence | band |
+| --- | --- | --- | --- | --- |
+| Repetitive AI story (uniform sentences, recycled vocabulary) | 0.95 | 0.71 | **0.89** | `likely_ai` |
+| Casual human review (informal, personal, specific) | 0.05 | 0.12 | **0.07** | `likely_human` |
+| Formal academic text (LLM leans AI, structure reads human) | 0.80 | 0.20 | **0.65** | `uncertain` |
+
+The first two land far apart (0.89 vs 0.07), showing the score produces meaningful variation rather than a constant flip. The third is a **divergence** case — the LLM leans AI (0.80) while the structural signal reads human (0.20), so the weighted score lands in `uncertain` rather than an accusation, exactly as intended when the two signals disagree.
+
+**How it was validated.** We tested four deliberate inputs (clear AI, clear human, formal-but-human, lightly-edited AI) and read the per-signal scores from the audit log, confirming they separate meaningfully — the clear cases land at opposite ends (see the examples above) while the borderline cases sit in `uncertain`. Calibrating against these inputs led us to tune the signal weights, the stylometric `TTR_MAX`, and Signal 1's prompt; those changes from the plan are detailed in **[Spec Reflection](#spec-reflection)**.
+
+---
+
+## Transparency Labels
+
+The label a reader sees is determined by the attribution band — the text is identical within a band, regardless of the exact confidence score. All three variants, verbatim:
+
+**`likely_ai` (confidence ≥ 0.70):**
+> "This content appears to have been generated by AI. This is an automated estimate — detection tools make mistakes and this may be wrong. If the creator believes this is incorrect, they can submit an appeal."
+
+**`uncertain` (confidence 0.40 – < 0.70):**
+> "Our automated system could not determine whether this content was written by a human or generated by AI. No judgment is implied about the creator."
+
+**`likely_human` (confidence < 0.40):**
+> "This content appears to have been written by a human. Our automated analysis found no significant signs of AI generation."
+
+---
+
+## Rate Limiting
+
+`POST /submit` is rate-limited per client IP via Flask-Limiter (`storage_uri="memory://"`):
+
+**`10 per minute; 100 per day`**
+
+- **10 / minute** absorbs a real creator's edit-and-resubmit bursts while stopping a script from flooding the LLM signal — the expensive part of the pipeline, since each submission costs a Groq API call.
+- **100 / day** caps sustained abuse from a single source over a longer window, where a per-minute limit alone would still allow thousands of calls.
+
+A creator submitting their own work touches the endpoint a handful of times an hour at most, so these limits sit well above honest usage while protecting the Groq free-tier quota. `/appeal` and `/log` are not rate-limited. Exceeding the limit returns a JSON `429` with a generic message; the limit detail is communicated via standard headers (`Retry-After`, `X-RateLimit-Limit/Remaining/Reset`) — the conventional machine-readable channel — rather than leaking the limit in the message body.
+
+**Evidence** — 12 rapid requests (first 10 succeed, the rest are rejected):
+
+```
+for i in $(seq 1 12); do
+  curl -s -o /dev/null -w "%{http_code}\n" -X POST http://localhost:5000/submit \
+    -H "Content-Type: application/json" \
+    -d '{"text": "This is a test submission for rate limit testing purposes only.", "creator_id": "ratelimit-test"}'
+done
+
+200
+200
+200
+200
+200
+200
+200
+200
+200
+200
+429
+429
+```
+
+---
+
+## Audit Log
+
+Every decision is written to a structured, append-only SQLite `audit_log` (one row per event), and `GET /log` returns the most recent entries as JSON. A **submission** event records the timestamp, `content_id`, attribution, confidence, both signal scores (`llm_score`, `stylometric_score`), the model's `llm_reason`, and status. An **appeal** event records the original attribution and the creator's `appeal_reasoning`, with the score fields left null — so the original decision and the appeal sit side by side for a human reviewer.
+
+**Sample (`GET /log`)** — five submission events spanning all three bands, plus one appeal (newest first):
+
+```json
+{
+    "entries": [
+        {
+            "appeal_reasoning": "This is my thesis. What do you mean 'uncertain' leaning AI?",
+            "attribution": "uncertain",
+            "confidence": null,
+            "content_id": "317e822e-4dfb-4299-b1e7-a7491fc3c9c8",
+            "event_type": "appeal",
+            "id": 6,
+            "llm_reason": null,
+            "llm_score": null,
+            "status": "under_review",
+            "stylometric_score": null,
+            "timestamp": "2026-06-30T12:03:52.408177+00:00"
+        },
+        {
+            "appeal_reasoning": null,
+            "attribution": "likely_ai",
+            "confidence": 0.8899336437063663,
+            "content_id": "cba7abcd-0ae0-4ba0-acfd-87deffeb2545",
+            "event_type": "submission",
+            "id": 5,
+            "llm_reason": "The text exhibits a predictable and formulaic structure, repetitive sentence patterns, and lacks personal voice or idiosyncratic details, indicating AI generation.",
+            "llm_score": 0.95,
+            "status": "classified",
+            "stylometric_score": 0.7097345748254653,
+            "timestamp": "2026-06-30T12:03:07.818385+00:00"
+        },
+        {
+            "appeal_reasoning": null,
+            "attribution": "likely_human",
+            "confidence": 0.2009400912373359,
+            "content_id": "2103b23e-2867-46cc-8ea6-9e83eb2398c0",
+            "event_type": "submission",
+            "id": 4,
+            "llm_reason": "The text exhibits a nuanced and balanced discussion of remote work, with a personal touch and specific consideration of individual differences.",
+            "llm_score": 0.19999999999999996,
+            "status": "classified",
+            "stylometric_score": 0.2037603649493437,
+            "timestamp": "2026-06-30T12:02:58.532522+00:00"
+        },
+        {
+            "appeal_reasoning": null,
+            "attribution": "uncertain",
+            "confidence": 0.6508434057527541,
+            "content_id": "317e822e-4dfb-4299-b1e7-a7491fc3c9c8",
+            "event_type": "submission",
+            "id": 3,
+            "llm_reason": "The text exhibits a smooth and predictable idea flow, generic vocabulary, and lacks personal voice or idiosyncratic details.",
+            "llm_score": 0.8,
+            "status": "classified",
+            "stylometric_score": 0.2033736230110159,
+            "timestamp": "2026-06-30T12:02:50.883267+00:00"
+        },
+        {
+            "appeal_reasoning": null,
+            "attribution": "likely_human",
+            "confidence": 0.06761911215251,
+            "content_id": "6240c26c-57ce-493d-8abb-e0b37d76bf9a",
+            "event_type": "submission",
+            "id": 2,
+            "llm_reason": "The text includes idiosyncratic details and personal experience, such as the specific reaction to the sodium content and the casual tone, which are characteristic of human authorship.",
+            "llm_score": 0.050000000000000044,
+            "status": "classified",
+            "stylometric_score": 0.12047644861003987,
+            "timestamp": "2026-06-30T12:02:45.589296+00:00"
+        },
+        {
+            "appeal_reasoning": null,
+            "attribution": "likely_ai",
+            "confidence": 0.7387755842414119,
+            "content_id": "c7d83eda-a450-4c83-abd1-95b3f81c3f6f",
+            "event_type": "submission",
+            "id": 1,
+            "llm_reason": "The text exhibits formulaic transitions and patterned hedging with phrases like 'it is important to note' and 'furthermore'.",
+            "llm_score": 0.92,
+            "status": "classified",
+            "stylometric_score": 0.19510233696564727,
+            "timestamp": "2026-06-30T12:02:40.493949+00:00"
+        }
+    ]
+}
+```
+
+**What produced these entries** (the audit log does not store the submitted text):
+
+| id | Submitted input | Result |
 | --- | --- | --- |
-| Signal weights (llm / stylometric) | `0.65 / 0.35` → | **`0.75 / 0.25`** |
-| `TTR_MAX` | `0.7` → | **`0.95`** |
+| 1 | "Clearly AI" sample — formal, boilerplate transitions | `likely_ai` (0.74) |
+| 2 | Casual human review (the ramen text) | `likely_human` (0.07) |
+| 3 | Formal academic paragraph (monetary policy) | `uncertain` (0.65) |
+| 4 | Lightly-edited "humanized" AI (remote-work reflection) | `likely_human` (0.20) |
+| 5 | Repetitive AI "gun-magic" story | `likely_ai` (0.89) |
+| 6 | Appeal on entry 3 (shares its `content_id`) | `under_review` |
 
-(`SPREAD_MAX` stayed at `8.0`.) `TTR_MAX` was raised because real inputs have TTRs of ~0.83–0.92, all above the original `0.7`, which left that metric saturated at zero. Weight shifted toward the LLM because stylometry proved unreliable on short prose.
+---
 
-We also adapted Signal 1's system prompt: the confidence scale was calibrated so that high confidence (0.90+) requires two or more concrete tells, and formal or academic tone alone is explicitly not treated as evidence of AI. This lets the pipeline reach `likely_ai` on clearly machine-generated text while holding formal-but-human writing in `uncertain`.
+## Known Limitations
 
-**Known limitation:** the hardest case is sophisticated AI that mimics formal human writing — both signals read it the same as a formal human author, so it lands right at the boundary. Lightly-edited or "humanized" AI can also slip through, since the LLM is persuaded by the added personal voice. The appeal workflow is the safeguard for the inverse case (a human wrongly flagged).
+**Sophisticated formal / academic AI.** A polished, formal AI piece reads the same as a careful or non-native human author to *both* signals — the LLM sees formal-but-plausible prose, and stylometry sees varied sentences and rich vocabulary. With nothing left to separate them, it lands right at the `likely_ai` boundary and can flip between `uncertain` and `likely_ai` between runs. This is the system's hardest case, and the main reason the appeal path exists.
+
+**Lightly-edited / "humanized" AI.** AI text revised to add personal voice, specific detail, or casual phrasing slips to `likely_human`. The LLM is persuaded by the added voice, and stylometry sees natural, varied prose — so both signals miss it. There is no surface feature left for either signal to catch.
+
+**Short AI submissions.** On short text (a few sentences), the stylometric signal is unreliable — type-token ratio is inflated (short texts rarely repeat words) and sentence-length spread is noisy with so few data points — so it reads short AI as human and drags the combined confidence down, even when the LLM correctly flags it. The structural metrics simply need enough sentences and words to be meaningful.
+
+---
+
+## Spec Reflection
+
+**How the spec helped.** Writing `planning.md` before any code gave the calibration step concrete targets. Because the spec defined exact band thresholds and what each signal's output should look like, we could tell when a metric was *broken* rather than merely imperfect — when type-token ratio clamped to 0 on every input, it contradicted the spec's claim that TTR should discriminate, which pointed straight at a miscalibrated `TTR_MAX`. The spec's core principle — *a false positive is the worst outcome* — also drove every threshold and label-wording decision without re-litigating it each time.
+
+**How the implementation diverged.** The plan's calibration constants did not survive contact with real inputs. Testing four deliberate samples surfaced two problems: `TTR_MAX = 0.7` left the TTR metric saturated at zero (real TTRs were 0.83–0.92, all above it), and stylometry was too noisy on short prose to carry 35% of the score. We retuned the signal weights from `0.65/0.35` to `0.75/0.25` and raised `TTR_MAX` to `0.95`. We also added a step not in the plan at all: calibrating Signal 1's prompt so high confidence requires concrete AI tells and formal tone alone is not treated as evidence — without it, formal human writing and clear AI were indistinguishable. `planning.md` deliberately keeps the original planned values (it is the plan); these tuned values live in the code and are documented here.
+
+---
+
+## AI Usage
+
+**1. Submission endpoint + Signal 1 (M3).** Directed the AI — with the Detection Signals (Signal 1) spec and the submission-flow diagram — to generate the Flask skeleton with the `POST /submit` route and the Groq `llm_signal` function. It produced a working route and a signal mapping the model's verdict + confidence to `llm_score`. *Revised:* had it also return the model's one-sentence reason (so the audit log records *why*, not just the score), and reframed the LLM's first criterion from "structural predictability" to "coherence & idea flow" so Signal 1 stays semantic and does not overlap the stylometric signal.
+
+**2. Second signal + confidence scoring (M4).** Directed the AI, from the Signal 2 formulas and the Confidence Scoring spec, to generate the `stylometric_signal` (sentence-spread + TTR) and the logic combining both scores. It produced both with the spec's weights and thresholds. *Revised:* it had bundled the confidence → attribution band mapping into the scorer; I moved that into the label generator so the confidence scorer keeps a single responsibility — produce the number, nothing more.
+
+**3. Production layer — label + appeal (M5).** Directed the AI, from the Transparency Labels and Appeals Workflow sections, to generate the label-generation function and the `POST /appeal` endpoint. It produced both, with the correct band → label mapping and the status update. *Revised:* replaced the magic-number `429` handler with the named `RateLimitExceeded` exception, and made the 429 body generic with the limit detail moved to standard rate-limit headers.
+
+**4. Stylometric calibration.** Directed the AI to run the four calibration inputs, report per-signal scores, and tune the constants. The run exposed that TTR was saturated at zero (`TTR_MAX = 0.7` sat below every real input) and that stylometry was too noisy on short text. *Revised / overrode:* raised `TTR_MAX` to 0.95 and reweighted to `0.75/0.25`; and when the clearly-AI sample still would not separate from formal human, directed a rewrite of Signal 1's prompt to a calibrated confidence scale — then caught a leakage where the prompt's example phrase appeared verbatim in a test input and had it removed.
